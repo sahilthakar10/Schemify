@@ -1,0 +1,3 @@
+com.codeint.schemify.processor.SchemifySchemaProcessorProvider
+com.codeint.schemify.processor.SchemifyPolymorphicProcessorProvider
+com.codeint.schemify.processor.SchemifyVariantProcessorProvider

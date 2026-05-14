@@ -1,0 +1,22 @@
+[versions]
+kotlin = "2.2.10"
+ksp = "2.2.10-2.0.2"
+gson = "2.11.0"
+kotlinpoet = "2.2.0"
+# AGP for compileOnly in gradle plugin (low for compatibility)
+agp-compat = "7.4.2"
+# AGP for sample-app build
+agp = "8.7.3"
+
+[libraries]
+ksp-api = { group = "com.google.devtools.ksp", name = "symbol-processing-api", version.ref = "ksp" }
+ksp-gradle = { group = "com.google.devtools.ksp", name = "com.google.devtools.ksp.gradle.plugin", version.ref = "ksp" }
+kotlinpoet-ksp = { group = "com.squareup", name = "kotlinpoet-ksp", version.ref = "kotlinpoet" }
+gson = { group = "com.google.code.gson", name = "gson", version.ref = "gson" }
+agp-api = { group = "com.android.tools.build", name = "gradle-api", version.ref = "agp-compat" }
+
+[plugins]
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+android-application = { id = "com.android.application", version.ref = "agp" }
+ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
