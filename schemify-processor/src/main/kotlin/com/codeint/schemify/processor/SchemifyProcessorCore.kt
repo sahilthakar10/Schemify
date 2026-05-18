@@ -41,6 +41,10 @@ data class SchemaProperty(
     val isMap: Boolean = false,
     val mapValueType: String = "",
     val mapValueProperties: List<SchemaProperty> = emptyList(),
+    /** When set, this property should emit `"$ref": "<value>"` instead of inline schema. */
+    val ref: String? = null,
+    /** When set on an array, items should emit `"$ref": "<value>"` instead of inline schema. */
+    val arrayItemRef: String? = null,
 )
 
 data class VariantSchema(
@@ -76,6 +80,12 @@ class SchemifyProcessorCore(
 ) {
 
     private val gson = Gson()
+
+    /**
+     * Tracks classes currently being processed to detect and break cyclic references.
+     * When a cycle is detected, the processor emits a `$ref` instead of recursing.
+     */
+    private val visiting = mutableSetOf<String>()
 
     // ── property extraction ────────────────────────────────────────────────
 
@@ -116,10 +126,22 @@ class SchemifyProcessorCore(
     }
 
     /**
-     * Processes all declared properties of a class and returns a list of [SchemaProperty].
+     * Processes all properties of a class (including inherited) and returns a list of [SchemaProperty].
+     * Uses a visited set to detect cycles — if a class is already being processed,
+     * returns empty to break the recursion (callers should check for `$ref` instead).
      */
-    fun processClass(decl: KSClassDeclaration): List<SchemaProperty> =
-        decl.getDeclaredProperties().map { processProperty(it) }.toList()
+    fun processClass(decl: KSClassDeclaration): List<SchemaProperty> {
+        val fqn = decl.qualifiedName?.asString() ?: return emptyList()
+        if (!visiting.add(fqn)) {
+            // Cycle detected — caller should handle via $ref
+            return emptyList()
+        }
+        try {
+            return decl.getAllProperties().map { processProperty(it) }.toList()
+        } finally {
+            visiting.remove(fqn)
+        }
+    }
 
     // ── Map helpers ────────────────────────────────────────────────────────
 
@@ -163,6 +185,11 @@ class SchemifyProcessorCore(
     fun convertPropertyToSchema(prop: SchemaProperty): Map<String, Any> {
         val map = mutableMapOf<String, Any>()
 
+        // $ref takes precedence — emit reference instead of inline schema
+        if (prop.ref != null) {
+            return mapOf("\$ref" to prop.ref)
+        }
+
         when {
             prop.isEnum -> {
                 map["type"] = "string"
@@ -170,22 +197,27 @@ class SchemifyProcessorCore(
             }
             prop.isArray -> {
                 map["type"] = "array"
-                val itemType = PropertyType.isReservedType(prop.arrayItemType)
-                if (itemType != null) {
-                    map["items"] = mapOf("type" to mapToJsonSchemaType(itemType))
-                } else if (prop.objectProperties.isNotEmpty()) {
-                    val nested = mutableMapOf<String, Any>("type" to "object")
-                    val props = mutableMapOf<String, Any>()
-                    val req = mutableListOf<String>()
-                    prop.objectProperties.forEach { child ->
-                        props[child.key] = convertPropertyToSchema(child)
-                        if (child.isRequired) req.add(child.key)
-                    }
-                    nested["properties"] = props
-                    if (req.isNotEmpty()) nested["required"] = req
-                    map["items"] = nested
+                if (prop.arrayItemRef != null) {
+                    // Array of $ref items (e.g. List<UIComponent> where UIComponent has @SchemaUnion)
+                    map["items"] = mapOf("\$ref" to prop.arrayItemRef)
                 } else {
-                    map["items"] = mapOf("type" to mapToJsonSchemaType(prop.arrayItemType))
+                    val itemType = PropertyType.isReservedType(prop.arrayItemType)
+                    if (itemType != null) {
+                        map["items"] = mapOf("type" to mapToJsonSchemaType(itemType))
+                    } else if (prop.objectProperties.isNotEmpty()) {
+                        val nested = mutableMapOf<String, Any>("type" to "object")
+                        val props = mutableMapOf<String, Any>()
+                        val req = mutableListOf<String>()
+                        prop.objectProperties.forEach { child ->
+                            props[child.key] = convertPropertyToSchema(child)
+                            if (child.isRequired) req.add(child.key)
+                        }
+                        nested["properties"] = props
+                        if (req.isNotEmpty()) nested["required"] = req
+                        map["items"] = nested
+                    } else {
+                        map["items"] = mapOf("type" to mapToJsonSchemaType(prop.arrayItemType))
+                    }
                 }
             }
             prop.isMap -> {
@@ -340,6 +372,14 @@ class SchemifyProcessorCore(
 
     // ── internal ───────────────────────────────────────────────────────────
 
+    /**
+     * Returns the `schemaId` from `@SchemaUnion` if the class has one, or null.
+     */
+    private fun getSchemaUnionId(decl: KSClassDeclaration): String? {
+        val ann = decl.findAnnotation(ANNOTATION_SCHEMA_UNION) ?: return null
+        return ann.argString("schemaId").ifEmpty { null }
+    }
+
     private fun buildProperty(
         key: String,
         explicitType: String?,
@@ -359,6 +399,25 @@ class SchemifyProcessorCore(
             val itemArg = resolvedType.arguments.firstOrNull()?.type?.resolve()
             val itemName = itemArg?.declaration?.simpleName?.asString() ?: "string"
             val itemDecl = itemArg?.declaration
+
+            // Check if array item has @SchemaUnion → emit $ref for items
+            if (itemDecl is KSClassDeclaration) {
+                val unionId = getSchemaUnionId(itemDecl)
+                if (unionId != null) {
+                    return SchemaProperty(
+                        key = key,
+                        type = "array",
+                        description = description,
+                        defaultValue = defaultValue,
+                        min = min, max = max,
+                        regex = regex,
+                        deprecated = deprecated,
+                        isArray = true,
+                        arrayItemType = itemName,
+                        arrayItemRef = "#$unionId",
+                    )
+                }
+            }
 
             // Check if array item is enum
             if (itemDecl is KSClassDeclaration && itemDecl.classKind == ClassKind.ENUM_CLASS) {
@@ -440,7 +499,24 @@ class SchemifyProcessorCore(
             )
         }
 
-        // Nested object
+        // Check if type has @SchemaUnion → emit $ref
+        if (declaration is KSClassDeclaration) {
+            val unionId = getSchemaUnionId(declaration)
+            if (unionId != null) {
+                return SchemaProperty(
+                    key = key,
+                    type = "object",
+                    description = description,
+                    defaultValue = defaultValue,
+                    min = min, max = max,
+                    regex = regex,
+                    deprecated = deprecated,
+                    ref = "#$unionId",
+                )
+            }
+        }
+
+        // Nested object (with cycle detection via visiting set)
         val reserved = explicitType ?: PropertyType.isReservedType(simpleName)
         if (reserved == null && declaration is KSClassDeclaration && declaration.classKind == ClassKind.CLASS) {
             val nested = processClass(declaration)
@@ -480,7 +556,7 @@ class SchemifyProcessorCore(
             propsMap[prop.key] = convertPropertyToSchema(prop)
         }
         val required = mutableListOf(discriminator)
-        required.addAll(properties.map { it.key })
+        required.addAll(properties.filter { it.isRequired }.map { it.key })
 
         return mapOf(
             "properties" to propsMap,
