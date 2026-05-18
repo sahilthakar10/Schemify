@@ -23,7 +23,7 @@ class SchemifyModulePlugin : Plugin<Project> {
 
     companion object {
         private const val SDK_GROUP = "com.codeint.schemify"
-        private const val SDK_VERSION = "1.0.0"
+        private const val SDK_VERSION = "1.1.0"
     }
 
     override fun apply(project: Project) {
